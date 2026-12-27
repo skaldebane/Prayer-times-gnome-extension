@@ -191,7 +191,7 @@ export default class PrayerTime extends Extension {
             nextPrayerI: 0,
         };
         this._menu.update(this._schedule);
-        this._tick();
+        // the next clock update replaces the "Time for ..." text, as for every other prayer
     }
 
     async refreshSchedule() {

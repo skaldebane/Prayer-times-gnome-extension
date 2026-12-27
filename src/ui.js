@@ -12,6 +12,7 @@ export class Menu extends PopupMenu.PopupMenu {
         super(sourceActor, arrowAlignment, arrowSide);
         this.extensionPath = extensionPath;
         this._currentActiveIndex = null;
+        this._rows = [];
         this._timeFormat = timeFormat;
     }
 
@@ -25,20 +26,19 @@ export class Menu extends PopupMenu.PopupMenu {
                     icon_size: 20,
                 }),
             );
-            menuItem.add_child(
-                new St.Label({
-                    text: prayer.name,
-                    style_class: "prayer-name",
-                }),
-            );
+            const nameLabel = new St.Label({
+                text: prayer.name,
+                style_class: "prayer-name",
+            });
+            menuItem.add_child(nameLabel);
             menuItem.add_child(new St.Widget({ x_expand: true }));
-            menuItem.add_child(
-                new St.Label({
-                    text: prayer.time.format(this._timeFormat),
-                }),
-            );
+            const timeLabel = new St.Label({
+                text: prayer.time.format(this._timeFormat),
+            });
+            menuItem.add_child(timeLabel);
 
             this.addMenuItem(menuItem);
+            this._rows.push({ nameLabel, timeLabel });
         }
         this.highlightItem(schedule.nextPrayerI);
     }
@@ -54,16 +54,12 @@ export class Menu extends PopupMenu.PopupMenu {
     }
 
     update(schedule) {
-        const rows = this._getMenuItems();
-
-        for (let i = 0; i < rows.length; i++) {
-            const children = rows[i].get_children();
+        for (let i = 0; i < this._rows.length; i++) {
+            const { nameLabel, timeLabel } = this._rows[i];
             const prayer = schedule.prayers[i];
 
-            const nameLabel = children[1];
             if (nameLabel.text !== prayer.name) nameLabel.set_text(prayer.name);
 
-            const timeLabel = children[children.length - 1];
             const formattedTime = prayer.time.format(this._timeFormat);
             if (timeLabel.text !== formattedTime) timeLabel.set_text(formattedTime);
         }
@@ -73,6 +69,7 @@ export class Menu extends PopupMenu.PopupMenu {
 
     destroy() {
         this.removeAll();
+        this._rows = [];
         this._currentActiveIndex = null;
     }
 }

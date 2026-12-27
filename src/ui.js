@@ -67,7 +67,7 @@ export class Menu extends PopupMenu.PopupMenu {
         this.highlightItem(schedule.nextPrayerI);
     }
 
-    destroy() {
+    clear() {
         this.removeAll();
         this._rows = [];
         this._currentActiveIndex = null;

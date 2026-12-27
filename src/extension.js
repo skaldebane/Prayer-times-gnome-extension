@@ -15,6 +15,10 @@ import { CalcPrayerTimes } from "./calc-prayer-times.js";
 
 export default class PrayerTime extends Extension {
     enable() {
+        // GNOME Shell disables and re-enables extensions when another one is disabled or uninstalled.
+        // When two of those operations overlap, enable() can be called twice in a row.
+        if (this._indicator) this.disable();
+
         this._settings = new SettingManager(this.getSettings(), this.metadata, this.reloadMain.bind(this));
         this._timeFormat = this._settings.clockFormat === "12h" ? _("%-I:%M %p") : _("%R");
 
@@ -26,8 +30,8 @@ export default class PrayerTime extends Extension {
         this._geoclueService = null;
         this._clockSignalId = null;
         this._soundFile = null;
-        this._wakeProxy = null;
         this._wakeSignalId = null;
+        this._cancellable = null;
 
         this._wallClock = new GnomeDesktop.WallClock();
 
@@ -36,27 +40,33 @@ export default class PrayerTime extends Extension {
             prayers: null,
             nextPrayerI: null,
         };
-        this._init().catch((e) => console.error(`[${this.metadata.name}]: Init error:`, e));
+        this._startMain();
 
         // update extension on system wake
-        Gio.DBusProxy.new_for_bus(Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, null, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", null, (source, result) => {
-            try {
-                this._wakeProxy = Gio.DBusProxy.new_for_bus_finish(result);
-                this._wakeSignalId = this._wakeProxy.connect("g-signal", (proxy, senderName, signalName, parameters) => {
-                    if (signalName === "PrepareForSleep" && !parameters.recursiveUnpack()[0]) this.refreshSchedule();
-                });
-            } catch (e) {
-                Main.notify(this.metadata.name, _("Failed to detect system sleep. Prayer times won't update automatically when your computer wakes up: %s").format(e.message));
-            }
+        this._wakeSignalId = Gio.DBus.system.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "/org/freedesktop/login1", null, Gio.DBusSignalFlags.NONE, (_connection, _sender, _path, _iface, _signal, parameters) => {
+            if (!parameters.recursiveUnpack()[0]) this.refreshSchedule();
         });
     }
 
-    async _init() {
+    // Runs an async task that is abandoned, without logging, once _destroyMain() cancels it.
+    // Tasks must check the cancellable after each await, before touching any state.
+    _runTask(label, task) {
+        const cancellable = this._cancellable;
+        task(cancellable).catch((e) => {
+            if (!cancellable.is_cancelled()) console.error(`[${this.metadata.name}]: ${label} error:`, e);
+        });
+    }
+
+    _startMain() {
+        this._cancellable = new Gio.Cancellable();
+        this._runTask("Init", (cancellable) => this._init(cancellable));
+    }
+    async _init(cancellable) {
         this._source = this._settings.source;
-        this._schedule = await this._resolveCurrentPrayerContext();
+        const schedule = await this._resolveCurrentPrayerContext(cancellable);
+        if (cancellable.is_cancelled()) return;
 
-        if (!this._menu) return;
-
+        this._schedule = schedule;
         this._menu.populate(this._schedule);
 
         if (this._settings.isSound) this._soundFile = Gio.File.new_for_path(this.path + "/assets/audio/athan.ogg");
@@ -64,16 +74,16 @@ export default class PrayerTime extends Extension {
         this._tick();
         this._clockSignalId = this._wallClock.connect("notify::clock", () => this._tick());
     }
-    async _resolveCurrentPrayerContext() {
+    async _resolveCurrentPrayerContext(cancellable) {
         const now = GLib.DateTime.new_now_local();
         const nowUsec = now.to_unix_usec();
         const cache = { mawaqitClient: null }; // cache Mawaqit prayer times for subsequent calls within this method
 
-        const todayTimes = await this._getPrayerTimes(now, cache);
+        const todayTimes = await this._getPrayerTimes(now, cancellable, cache);
 
         // before today fajr
         if (todayTimes.fajr.to_unix_usec() > nowUsec) {
-            const yesterdayTimes = await this._getPrayerTimes(now.add_days(-1), cache);
+            const yesterdayTimes = await this._getPrayerTimes(now.add_days(-1), cancellable, cache);
             // edge case when new day but yesterday isha hasn't passed
             if (yesterdayTimes.isha.to_unix_usec() > nowUsec) {
                 const prayers = this._buildPrayerList(yesterdayTimes);
@@ -86,7 +96,7 @@ export default class PrayerTime extends Extension {
         // after today isha
         if (nowUsec >= todayTimes.isha.to_unix_usec()) {
             return {
-                prayers: this._buildPrayerList(await this._getPrayerTimes(now.add_days(1), cache)),
+                prayers: this._buildPrayerList(await this._getPrayerTimes(now.add_days(1), cancellable, cache)),
                 nextPrayerI: 0,
             };
         }
@@ -113,7 +123,7 @@ export default class PrayerTime extends Extension {
         return [fajr, { id: "duha", name: _("Duha"), time: prayerTimes.duha ?? null }, dhuhr, asr, maghrib, isha];
     }
 
-    async _getPrayerTimes(dateTime, cache = { mawaqitClient: null }) {
+    async _getPrayerTimes(dateTime, cancellable, cache = { mawaqitClient: null }) {
         const ymd = dateTime.get_ymd();
 
         // try Mawaqit if selected
@@ -122,6 +132,8 @@ export default class PrayerTime extends Extension {
                 if (!cache.mawaqitClient) cache.mawaqitClient = new MawaqitClient(this.metadata.name, this._settings.mawaqitSlug);
                 return await cache.mawaqitClient.fetchPrayerTimes(ymd);
             } catch (e) {
+                if (cancellable.is_cancelled()) throw e;
+
                 const useAuto = this._settings.isFallbackAutoLocation;
 
                 this._source = useAuto ? "auto" : "manual";
@@ -138,6 +150,8 @@ export default class PrayerTime extends Extension {
                 await this._geoclueService.start();
                 return new CalcPrayerTimes(ymd, GLib.TimeZone.new_local(), this._geoclueService.currentLocation, this._settings.calcMethod, this._settings.asrMethod, this._settings.highLatAdjustment);
             } catch (e) {
+                if (cancellable.is_cancelled()) throw e;
+
                 if (this._geoclueService) this._destroyGeoclue(); // destroy if initialised before then failed on current run
                 this._source = "manual";
                 Main.notify(this.metadata.name, _("Failed to find location automatically. Defaulting to manual calculations: %s").format(e.message));
@@ -162,7 +176,7 @@ export default class PrayerTime extends Extension {
 
             // shift to tomorrow / next prayer
             if (this._schedule.nextPrayerI === this._schedule.prayers.length - 1) {
-                this._advanceToNextDay();
+                this._runTask("Advance", (cancellable) => this._advanceToNextDay(cancellable));
             } else {
                 this._menu.highlightItem(++this._schedule.nextPrayerI);
             }
@@ -185,21 +199,27 @@ export default class PrayerTime extends Extension {
                 ? _("%s in %s").format(nextPrayer.name, `${String((minutesLeft / 60) | 0).padStart(2, "0")}:${String(minutesLeft % 60).padStart(2, "0")}`)
                 : _("%s: %s").format(nextPrayer.name, nextPrayer.time.format(this._timeFormat));
     }
-    async _advanceToNextDay() {
+    async _advanceToNextDay(cancellable) {
+        const prayerTimes = await this._getPrayerTimes(this._schedule.prayers[0].time.add_days(1), cancellable);
+        if (cancellable.is_cancelled()) return;
+
         this._schedule = {
-            prayers: this._buildPrayerList(await this._getPrayerTimes(this._schedule.prayers[0].time.add_days(1))),
+            prayers: this._buildPrayerList(prayerTimes),
             nextPrayerI: 0,
         };
         this._menu.update(this._schedule);
         // the next clock update replaces the "Time for ..." text, as for every other prayer
     }
 
-    async refreshSchedule() {
-        this._schedule = await this._resolveCurrentPrayerContext();
+    refreshSchedule() {
+        this._runTask("Refresh", (cancellable) => this._refreshSchedule(cancellable));
+    }
+    async _refreshSchedule(cancellable) {
+        const schedule = await this._resolveCurrentPrayerContext(cancellable);
+        if (cancellable.is_cancelled()) return;
 
-        if (!this._menu) return;
+        this._schedule = schedule;
         this._menu.update(this._schedule);
-
         this._tick();
     }
 
@@ -211,8 +231,10 @@ export default class PrayerTime extends Extension {
     }
 
     _destroyMain() {
+        this._cancellable.cancel();
+
         this._indicator.text = "...";
-        this._menu.destroy();
+        this._menu.clear();
 
         if (this._clockSignalId) {
             this._wallClock.disconnect(this._clockSignalId);
@@ -228,33 +250,30 @@ export default class PrayerTime extends Extension {
     }
     reloadMain() {
         this._destroyMain();
-        this._init().catch((e) => console.error(`[${this.metadata.name}]: Reload error:`, e));
+        this._startMain();
     }
 
     disable() {
-        if (this._wakeProxy) {
-            if (this._wakeSignalId) {
-                this._wakeProxy.disconnect(this._wakeSignalId);
-                this._wakeSignalId = null;
-            }
-            this._wakeProxy = null;
+        // may already be disabled, see enable()
+        if (!this._indicator) return;
+
+        if (this._wakeSignalId) {
+            Gio.DBus.system.signal_unsubscribe(this._wakeSignalId);
+            this._wakeSignalId = null;
         }
 
         this._destroyMain();
+        this._cancellable = null;
+        this._wallClock = null;
 
-        if (this._wallClock) this._wallClock = null;
-
-        if (this._indicator) {
-            this._indicator.destroy();
-            this._indicator = null;
-        }
+        // also destroys the menu
+        this._indicator.destroy();
+        this._indicator = null;
         this._menu = null;
 
         this._timeFormat = null;
 
-        if (this._settings) {
-            this._settings.destroy();
-            this._settings = null;
-        }
+        this._settings.destroy();
+        this._settings = null;
     }
 }

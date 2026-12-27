@@ -1,3 +1,4 @@
+import Gio from "gi://Gio";
 import Geoclue from "gi://Geoclue";
 import GObject from "gi://GObject";
 
@@ -10,15 +11,19 @@ export class GeoclueService {
         this._signalId = null;
         this.currentLocation = null;
         this._startPromise = null;
+        this._cancellable = new Gio.Cancellable();
     }
 
     start() {
         if (this._startPromise) return this._startPromise;
 
         this._startPromise = new Promise((resolve, reject) => {
-            Geoclue.Simple.new_with_thresholds(this._extensionId, Geoclue.AccuracyLevel.NEIGHBORHOOD, 600, 5000, null, (source, result) => {
+            Geoclue.Simple.new_with_thresholds(this._extensionId, Geoclue.AccuracyLevel.NEIGHBORHOOD, 600, 5000, this._cancellable, (source, result) => {
                 try {
-                    this._geoclueProxy = Geoclue.Simple.new_with_thresholds_finish(result);
+                    const geoclueProxy = Geoclue.Simple.new_with_thresholds_finish(result);
+                    // destroy() may have run after the request completed but before this callback
+                    this._cancellable.set_error_if_cancelled();
+                    this._geoclueProxy = geoclueProxy;
 
                     const location = this._geoclueProxy.get_location();
                     this.currentLocation = { latitude: location.latitude, longitude: location.longitude };
@@ -40,6 +45,7 @@ export class GeoclueService {
     }
 
     destroy() {
+        this._cancellable.cancel();
         if (this._geoclueProxy) {
             if (this._signalId) {
                 this._geoclueProxy.disconnect(this._signalId);
